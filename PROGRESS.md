@@ -84,6 +84,28 @@ remain.
 - For each candidate log: source URL, licence, file size, format, units, duration.
 - Recommend one; ask Ben before downloading anything (nothing over 2 GB).
 
+### Iteration 1: candidates (checked against each archive's own API metadata, nothing downloaded)
+
+| # | Dataset | Licence | Format | Units / channels | Duration | Size |
+|---|---|---|---|---|---|---|
+| A | **DANDI 001603** "Preconfigured neuronal firing sequences in human brain organoids" (van der Molen et al. 2025, Nat. Neurosci.). HO1–4 are sourced from Sharf et al. 2022 (MaxOne HD-MEA), HO5–8 from Alam El Din et al. 2025. <https://dandiarchive.org/dandiset/001603> | CC-BY-4.0 | NWB (HDF5), curated spike-sorted `Units` | not in metadata; known after opening | not in metadata | `sub-HO1/sub-HO1_ses-20250924T002125.nwb` **24.0 MB** (Homo sapiens, 7 months, "Curated spikes"); HO4 22.5 MB; HO5 185.7 MB. Raw `_ecephys` files are 2.1–2.4 GB (over the 2 GB cap; not needed) |
+| B | **Sharf et al. 2022** "Extracellular Recordings from Human Brain Organoids Using High-density CMOS Arrays", Dryad doi:10.25349/D9031Z, mirrored at <https://zenodo.org/records/6578989> | CC0 | `kilosort2.zip`: MATLAB files, cell array `units` with `spike_train` + sampling rate + unit locations (per README) | per paper, e.g. 131 units in one raster (secondhand, unverified) | unknown | `kilosort2.zip` **929.5 MB** (all MaxOne recordings). Raw `.raw.h5` files 1.7–2.2 GB, several over 2 GB |
+| C | **FinalSpark forebrain organoids** "Spontaneous activity spike data and RNA-seq…" <https://zenodo.org/records/20286251> (v2, 2026) | CC-BY-4.0 (RNA-seq PDF is FinalSpark property) | threshold-detected spikes (6× RMS, manually verified), **not spike-sorted** | 8 electrodes per organoid | 600 s (1800 s for 58%) | `Indiv_organoids.zip` 7.6 MB; `population_results.zip` 208.4 MB |
+| D | **Trujillo et al. 2019** (Muotri lab, Cell Stem Cell) <https://zenodo.org/records/4751759> | CC-BY-4.0 | `.mat` per date: LFP + multi-unit threshold spike times (12 wells × 64 channels, 12.5 kHz), **not spike-sorted** | 64 channels × 12 wells | unknown | 1.1–2.5 GB per file |
+| – | DANDI 001336 shell-MEA neuromodulation (Johnson & Acha) | CC-BY-4.0 | NWB | 3 subjects | – | 34.5 GB total; stimulation study, less suited |
+
+**Recommendation: A, `sub-HO1` (24 MB).** It is spike-sorted and curated, human, from the
+MaxOne dataset named in CLAUDE.md, small, CC-BY-4.0, and has per-unit identity for M2.
+It needs `h5py` (on GOAL_LOOP's allowed list "only if the chosen dataset needs it"):
+NWB is HDF5, so the `Units` table can be read with h5py alone, without pynwb. Credit:
+van der Molen et al. 2025 (DANDI 001603) and Sharf et al. 2022 (original recordings),
+pending confirmation of which Sharf organoid HO1 is.
+Fallback: B (CC0, original Kilosort2 output) if A's units look wrong. 929.5 MB, and
+the `.mat` version is unknown: v7.3 opens with h5py, older versions need scipy (ask).
+C and D are threshold-detected multi-unit activity, not spike-sorted.
+
+**Waiting on Ben:** approval to download A/sub-HO1 (24 MB) and install h5py.
+
 ## Ideas
 - Log-scale or percentile tone mapping so dense trail keeps structure (open question 3).
 - Record frames asynchronously or as raw arrays to cut the recording fps cost.
