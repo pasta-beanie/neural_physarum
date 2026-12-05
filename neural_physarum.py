@@ -233,9 +233,19 @@ def parse_args():
                     help="save frames as PNG into DIR")
     ap.add_argument("--record-every", type=int, default=10, metavar="K",
                     help="with --record, save every K-th simulated frame (default 10)")
+    ap.add_argument("--fixed-dt", type=float, default=None, metavar="SECONDS",
+                    help="simulated seconds per step; default 1/60 when --headless or "
+                         "--record, else wall clock. 0 forces wall clock.")
     args = ap.parse_args()
     if args.headless and args.seconds is None:
         ap.error("--headless needs --seconds so the run always ends")
+    # Agents move MOVE_STEP per *step*, while the driver and closed loop think in
+    # seconds. In the window the step rate is ~60 fps, so 1 s ~ 60 steps. Headless
+    # runs far faster, so with wall-clock dt the trail would evolve ~26x more per
+    # simulated second than in the live piece. A fixed dt keeps them in step:
+    # one step = one 60 fps video frame = 1/60 s for the driver.
+    if args.fixed_dt is None:
+        args.fixed_dt = 1.0 / 60.0 if (args.headless or args.record) else 0.0
     return args
 
 def main():
@@ -263,6 +273,7 @@ def main():
     running = True
     last_time = time.time()
     last_print = last_time
+    last_print_sim = 0.0
     frames = 0
     sim_time = 0.0       # simulated (unpaused) seconds, for --seconds
     sim_frames = 0       # simulated frames, for --record-every and the summary
@@ -273,6 +284,8 @@ def main():
     print(f"Agents: {PARTICLE_N:,} | Grid: {GRID_SIZE}x{GRID_SIZE}"
           + (" | headless" if args.headless else ""))
     print(f"Closed loop: {'on' if loop.enabled else 'off'} (gain {loop.gain})")
+    print("Time step: " + (f"fixed {args.fixed_dt:.5f} s/step ({1 / args.fixed_dt:.0f} steps per simulated s)"
+                           if args.fixed_dt > 0 else "wall clock"))
     if args.seconds is not None:
         print(f"Timed run: {args.seconds:g} s"
               + (f" | recording every {args.record_every} frames to {args.record}" if args.record else ""))
@@ -281,7 +294,9 @@ def main():
 
     while running and (gui is None or gui.running):
         now = time.time()
-        dt = now - last_time
+        # Simulated time per step: fixed (deterministic, matches video frames)
+        # or wall clock (live window). fps below is always measured in wall time.
+        dt = args.fixed_dt if args.fixed_dt > 0 else now - last_time
         last_time = now
 
         # Events (windowed mode only)
@@ -324,12 +339,13 @@ def main():
             if osc is not None:
                 osc.send_frame(mod, stats, fb, loop.enabled, PARTICLE_N)
 
-            # Print a status line every 2 seconds
+            # Print a status line every 2 simulated seconds (fps in wall time)
             frames += 1
-            if now - last_print >= 2.0:
-                fps = frames / (now - last_print)
+            if sim_time - last_print_sim >= 2.0:
+                fps = frames / max(now - last_print, 1e-9)
                 frames = 0
                 last_print = now
+                last_print_sim = sim_time
                 print(f"{fps:5.1f} fps | rate {mod['rate']:.2f} | deposit {mod['deposit']:.2f} | "
                       f"density {stats.mean_density:.2f} | occupancy {stats.occupancy:.2f} | "
                       f"loop err {fb.error:+.2f} burst x{fb.burst_prob_scale:.2f}")

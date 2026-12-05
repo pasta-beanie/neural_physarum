@@ -57,6 +57,33 @@ this number). Recording costs a lot: saving a 1024² PNG every 60 frames drops i
 3. Display saturates: mean trail ≈ 13–24, tone map is `x*0.8` clamped at 1, so most
    trail renders pure white. Matters for M2/M4 visuals.
 
+### Iteration 2 (2026-12-05): fixed time step (Ben approved, open question 1)
+**Changed**
+- `--fixed-dt SECONDS`: default 1/60 when `--headless` or `--record`, wall clock in
+  the window (`--fixed-dt 0` forces wall clock). One step = one 60 fps video frame
+  = 1/60 s for the driver and closed loop. The status line now prints every 2
+  *simulated* seconds (unchanged in the window, where the two are equal).
+
+**Verified (measured)**
+- `out/m0_fixed_dt`: 20 s headless → exactly 1200 steps, 20 frames; final frame shows
+  ring/cell structure instead of collapsed blobs.
+- `out/m0_fixed_dt_status`: occupancy 0.97 → 0.75 → 0.62 → 0.54 at 2 s intervals,
+  vs 1.00 → 0.86 → 0.62 → 0.50 in the earlier 60 fps windowed run. Headless runs
+  now track the live piece.
+- fps baseline unchanged (the cost per step is the same): **1588 fps** stands for M2.
+- Note: runs shorter than ~2 s of wall time get few or no sysmon samples.
+
+Open question 1 is resolved. Questions 2 (windowed check by Ben) and 3 (saturation)
+remain.
+
+## M1: Real data
+
+### Iteration 1 (2026-12-05) plan
+- Search for public, spike-sorted human brain organoid recordings (MaxOne/MaxWell
+  HD-MEA first, then other MEA sets).
+- For each candidate log: source URL, licence, file size, format, units, duration.
+- Recommend one; ask Ben before downloading anything (nothing over 2 GB).
+
 ## Ideas
 - Log-scale or percentile tone mapping so dense trail keeps structure (open question 3).
 - Record frames asynchronously or as raw arrays to cut the recording fps cost.
