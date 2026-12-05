@@ -28,6 +28,7 @@ Controls (in window):
 """
 
 import argparse
+import os
 import taichi as ti
 import math
 import time
@@ -223,12 +224,29 @@ def parse_args():
     ap.add_argument("--osc-host", default="127.0.0.1")
     ap.add_argument("--osc-port", type=int, default=7000)
     ap.add_argument("--osc-hz", type=float, default=60.0, help="max OSC send rate")
-    return ap.parse_args()
+    # Unattended / timed runs (see tools/run_timed.py)
+    ap.add_argument("--headless", action="store_true",
+                    help="no window; use with --seconds (keyboard/mouse controls unavailable)")
+    ap.add_argument("--seconds", type=float, default=None,
+                    help="exit cleanly after N seconds of simulated (unpaused) run time")
+    ap.add_argument("--record", metavar="DIR", default=None,
+                    help="save frames as PNG into DIR")
+    ap.add_argument("--record-every", type=int, default=10, metavar="K",
+                    help="with --record, save every K-th simulated frame (default 10)")
+    args = ap.parse_args()
+    if args.headless and args.seconds is None:
+        ap.error("--headless needs --seconds so the run always ends")
+    return args
 
 def main():
     args = parse_args()
 
-    gui = ti.GUI("Neural-Modulated Physarum", res=(GRID_SIZE, GRID_SIZE), fast_gui=True)
+    # Headless runs skip the window entirely (no per-frame image upload either);
+    # frames are only rendered when they are being recorded.
+    gui = None if args.headless else ti.GUI(
+        "Neural-Modulated Physarum", res=(GRID_SIZE, GRID_SIZE), fast_gui=True)
+    if args.record:
+        os.makedirs(args.record, exist_ok=True)
     init_agents()
     init_grid()
     phase[None] = 0
@@ -242,39 +260,52 @@ def main():
     osc = OSCBridge(args.osc_host, args.osc_port, args.osc_hz) if args.osc else None
 
     paused = False
+    running = True
     last_time = time.time()
     last_print = last_time
     frames = 0
+    sim_time = 0.0       # simulated (unpaused) seconds, for --seconds
+    sim_frames = 0       # simulated frames, for --record-every and the summary
+    saved = 0
+    run_start = last_time
 
     print("Neural-Modulated Physarum")
-    print(f"Agents: {PARTICLE_N:,} | Grid: {GRID_SIZE}x{GRID_SIZE}")
+    print(f"Agents: {PARTICLE_N:,} | Grid: {GRID_SIZE}x{GRID_SIZE}"
+          + (" | headless" if args.headless else ""))
     print(f"Closed loop: {'on' if loop.enabled else 'off'} (gain {loop.gain})")
-    print("Click to add food | Space: pause | R: reset | F: feedback | Esc: quit")
+    if args.seconds is not None:
+        print(f"Timed run: {args.seconds:g} s"
+              + (f" | recording every {args.record_every} frames to {args.record}" if args.record else ""))
+    if gui is not None:
+        print("Click to add food | Space: pause | R: reset | F: feedback | Esc: quit")
 
-    while gui.running:
+    while running and (gui is None or gui.running):
         now = time.time()
         dt = now - last_time
         last_time = now
 
-        # Events
-        for e in gui.get_events(gui.PRESS):
-            if e.key == gui.ESCAPE:
-                gui.running = False
-            elif e.key == gui.SPACE:
-                paused = not paused
-            elif e.key == 'r':
-                init_agents()
-                init_grid()
-                loop.reset()
-            elif e.key == 'f':
-                loop.enabled = not loop.enabled
-                print(f"Closed loop: {'on' if loop.enabled else 'off'}")
+        # Events (windowed mode only)
+        if gui is not None:
+            for e in gui.get_events(gui.PRESS):
+                if e.key == gui.ESCAPE:
+                    gui.running = False
+                elif e.key == gui.SPACE:
+                    paused = not paused
+                elif e.key == 'r':
+                    init_agents()
+                    init_grid()
+                    loop.reset()
+                elif e.key == 'f':
+                    loop.enabled = not loop.enabled
+                    print(f"Closed loop: {'on' if loop.enabled else 'off'}")
 
-        if gui.is_pressed(gui.LMB):
-            mx, my = gui.get_cursor_pos()
-            add_food(int(mx * GRID_SIZE), int(my * GRID_SIZE), 5.0)
+            if gui.is_pressed(gui.LMB):
+                mx, my = gui.get_cursor_pos()
+                add_food(int(mx * GRID_SIZE), int(my * GRID_SIZE), 5.0)
 
         if not paused:
+            sim_time += dt
+            sim_frames += 1
             # Update neural modulation
             mod = driver.update(dt)
             deposit_strength[None] = mod["deposit"]
@@ -306,10 +337,22 @@ def main():
         # Render trail: tone-map on the GPU and blit the vector field directly.
         # (fast_gui only accepts a ti.Vector.field, and this also avoids copying
         # both 4 MB grid buffers to the CPU every frame.)
-        render_trail()
-        gui.set_image(display)
-        gui.show()
+        record_now = (args.record and not paused and sim_frames % args.record_every == 0)
+        if gui is not None or record_now:
+            render_trail()
+        if record_now:
+            ti.tools.imwrite(display, os.path.join(args.record, f"frame_{sim_frames:06d}.png"))
+            saved += 1
+        if gui is not None:
+            gui.set_image(display)
+            gui.show()
 
+        if args.seconds is not None and sim_time >= args.seconds:
+            running = False
+
+    wall = time.time() - run_start
+    print(f"Run summary: {sim_time:.1f} s simulated | {sim_frames} frames | "
+          f"mean {sim_frames / wall if wall > 0 else 0:.1f} fps | {saved} frames saved")
     print("Done.")
 
 if __name__ == "__main__":
