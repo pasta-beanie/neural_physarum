@@ -26,6 +26,24 @@ Options:
   ```
 - `--open-loop` — start with feedback off
 - `--gain G` — feedback strength (negative = runaway positive feedback)
+- `--look piece` — log tone map, cool trail, warm glow where units fire (default `classic`)
+- `--agents N`, `--seed S` — agent count (default 500,000) and random seed. Runs with the same seed are bit-identical.
+- `--realtime` — pace headless runs to the wall clock (live OSC)
+- `--headless --seconds N [--record DIR --record-every K] [--log-frames FILE.npz]` — unattended runs; normally started via `tools/run_timed.py`, which also watches GPU temperature, VRAM and RAM
+
+## The organoid piece
+
+Uses DANDI 001603 (CC-BY-4.0). See `MAPPINGS.md` for credit, mappings and measurements. Put the NWB file at `data/dandi_001603/sub-HO1_ses-20250924T002125.nwb` (`pip install h5py`), then:
+
+```bash
+python neural_physarum.py --score scores/organoid_piece.json        # watch it in the window
+# render: 150 s, every 2nd step -> 4,500 PNGs, plus an activity log for the sound
+python tools/run_timed.py --seconds 150 --allow-long --grace 300 --tag piece -- --score scores/organoid_piece.json --log-frames out/piece/activity.npz
+python tools/sonify.py out/piece/activity.npz out/piece/activity.wav
+cat out/piece/frames/*.png | ffmpeg -f image2pipe -framerate 30 -i - -i out/piece/activity.wav -vf scale=1080:1080 -c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p -c:a aac -shortest out/piece/piece.mp4
+```
+
+The score is 75 s with the closed loop off, then the same recording segment again with it on.
 
 ## Project Files
 
@@ -38,6 +56,10 @@ Options:
 | `osc_bridge.py`       | Optional OSC sender for TouchDesigner        |
 | `modulation.py`       | Neural features → agent parameters (shared)  |
 | `drivers/`            | Synthetic and organoid spike-replay drivers  |
+| `frame_writer.py`     | Fast threaded PNG writer for recordings      |
+| `scores/`             | Scripted runs (seed, length, timed events)   |
+| `MAPPINGS.md`         | Data → image/sound mappings, dataset credit  |
+| `tools/`              | sysmon, run_timed, osc_listener, sonify      |
 | `requirements.txt`    | Dependencies                                 |
 | `README.md`           | This file                                    |
 
@@ -50,8 +72,6 @@ Options:
 
 ## Next Directions
 
-- Closed-loop feedback (trail statistics → driver)
-- OSC bridge to TouchDesigner
 - Verify the MaxWell .h5 loader against a real Dryad/Zenodo recording
 - Multi-species agents (boids / stigmergic termites sharing the trail field)
 - Richer modulation presets
@@ -61,5 +81,5 @@ See `CLAUDE.md` and `prompt.md` for detailed guidance when working with Claude C
 ## Hardware Notes
 
 - RTX 4070: comfortably handles 1–2M agents.
-- Mac: reduce `PARTICLE_N` if needed for interactive rates.
+- Mac: pass `--agents 250000` (or lower) if needed for interactive rates.
 - `ti.init(arch=ti.gpu)` auto-selects CUDA or Metal.

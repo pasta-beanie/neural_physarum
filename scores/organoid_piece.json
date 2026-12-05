@@ -1,0 +1,18 @@
+{
+  "_about": "M4 piece: 150 s. The first half replays the recording with the closed loop off; at 75 s playback jumps back to the start and the same segment plays again with the loop on, so the two halves differ only by the software feedback.",
+  "seed": 7,
+  "seconds": 150,
+  "agents": 500000,
+  "args": {
+    "driver": "organoid",
+    "data": "data/dandi_001603/sub-HO1_ses-20250924T002125.nwb",
+    "speed": 0.5,
+    "look": "piece",
+    "open-loop": true,
+    "record-every": 2
+  },
+  "events": [
+    {"t": 0, "loop": "open"},
+    {"t": 75, "loop": "closed", "seek": 0}
+  ]
+}
