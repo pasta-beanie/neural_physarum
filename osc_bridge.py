@@ -14,6 +14,7 @@ Addresses sent (one float/int each, rate-limited to `max_hz`):
     /neural/sense_dist      sensor distance (cells)
     /neural/move_angle      turn angle (radians)
     /neural/burst           current burst envelope (0 when quiet)
+    /neural/synchrony       fraction of channels active (organoid driver; 0 otherwise)
     /stats/trail_density    mean trail value per cell (raw units)
     /stats/occupancy        fraction of cells with visible trail (0..1)
     /stats/agent_count      number of agents (int)
@@ -97,6 +98,7 @@ class OSCBridge:
             "/neural/sense_dist": float(mod["sense_dist"]),
             "/neural/move_angle": float(mod["move_angle"]),
             "/neural/burst": float(mod.get("burst", 0.0)),
+            "/neural/synchrony": float(mod.get("synchrony", 0.0)),
             "/stats/trail_density": float(stats.mean_density),
             "/stats/occupancy": float(stats.occupancy),
             "/stats/agent_count": int(agent_count),

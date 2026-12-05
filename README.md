@@ -19,6 +19,11 @@ Controls inside the window:
 
 Options:
 - `--osc` (with `--osc-host`, `--osc-port`, default 127.0.0.1:7000) — stream values to TouchDesigner; needs `pip install python-osc`. Address list and TD setup are in `osc_bridge.py`.
+- `--driver organoid --data FILE [--speed N]` — replay recorded spike times (CSV/NPZ, MaxWell .h5 sketched) instead of the synthetic driver; falls back to synthetic if the file is missing. Try it without downloading anything:
+  ```bash
+  python -m drivers.organoid_driver --make-example data/example_spikes.csv
+  python neural_physarum.py --driver organoid --data data/example_spikes.csv --speed 2
+  ```
 - `--open-loop` — start with feedback off
 - `--gain G` — feedback strength (negative = runaway positive feedback)
 
@@ -31,6 +36,8 @@ Options:
 | `neural_physarum.py`  | Main simulation + synthetic driver           |
 | `closed_loop.py`      | Trail density → driver homeostatic feedback  |
 | `osc_bridge.py`       | Optional OSC sender for TouchDesigner        |
+| `modulation.py`       | Neural features → agent parameters (shared)  |
+| `drivers/`            | Synthetic and organoid spike-replay drivers  |
 | `requirements.txt`    | Dependencies                                 |
 | `README.md`           | This file                                    |
 
@@ -45,7 +52,7 @@ Options:
 
 - Closed-loop feedback (trail statistics → driver)
 - OSC bridge to TouchDesigner
-- Real public organoid data loader
+- Verify the MaxWell .h5 loader against a real Dryad/Zenodo recording
 - Multi-species agents (boids / stigmergic termites sharing the trail field)
 - Richer modulation presets
 

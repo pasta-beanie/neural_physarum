@@ -16,6 +16,7 @@ Usage:
   python neural_physarum.py                 # closed loop on, no OSC
   python neural_physarum.py --osc           # also stream to TouchDesigner
   python neural_physarum.py --open-loop     # original open-loop behaviour
+  python neural_physarum.py --driver organoid --data spikes.csv   # replay recorded spikes
   python neural_physarum.py --help          # all options
 
 Controls (in window):
@@ -28,12 +29,12 @@ Controls (in window):
 
 import argparse
 import taichi as ti
-import numpy as np
 import math
 import time
 
 from closed_loop import ClosedLoopController, TrailStats
 from osc_bridge import OSCBridge
+from drivers import SyntheticNeuralDriver, OrganoidDriver
 
 # ---------------------------------------------------------------------------
 # Config
@@ -49,10 +50,7 @@ MOVE_STEP = 1.8
 MOVE_ANGLE_BASE = 0.15 * math.pi
 DEPOSIT_BASE = 1.0
 
-# Neural modulation ranges
-DEPOSIT_RANGE = (0.3, 2.5)
-SENSE_DIST_RANGE = (2.0, 12.0)
-MOVE_ANGLE_RANGE = (0.05 * math.pi, 0.4 * math.pi)
+# Neural modulation ranges live in modulation.py (shared by all drivers)
 
 # Closed-loop feedback
 OCCUPANCY_THRESHOLD = 1.0     # trail value above which a cell counts as "occupied"
@@ -209,64 +207,14 @@ def read_trail_stats() -> TrailStats:
     )
 
 # ---------------------------------------------------------------------------
-# Synthetic Neural Driver
-# ---------------------------------------------------------------------------
-class SyntheticNeuralDriver:
-    """Mimics organoid population rate with slow oscillations + occasional bursts.
-
-    Closed-loop hook: `set_feedback()` lets an external controller scale the
-    burst probability and shift the baseline rate, analogous to stimulating a
-    culture based on what its output is doing. With the defaults (scale 1,
-    offset 0) behaviour is identical to the open-loop driver.
-    """
-    BURST_PROB = 0.08
-
-    def __init__(self):
-        self.t = 0.0
-        self.burst_timer = 0.0
-        self.burst_strength = 0.0
-        self.burst_prob_scale = 1.0
-        self.baseline_offset = 0.0
-
-    def set_feedback(self, burst_prob_scale: float = 1.0, baseline_offset: float = 0.0):
-        self.burst_prob_scale = burst_prob_scale
-        self.baseline_offset = baseline_offset
-
-    def update(self, dt: float) -> dict:
-        self.t += dt
-        # Baseline slow oscillation (theta-like), shifted by feedback
-        base = 0.5 + self.baseline_offset + 0.3 * math.sin(self.t * 0.4)
-        # Occasional bursts
-        self.burst_timer -= dt
-        if self.burst_timer <= 0:
-            burst_prob = min(self.BURST_PROB * self.burst_prob_scale, 1.0)
-            if np.random.rand() < burst_prob:
-                self.burst_strength = np.random.uniform(0.6, 1.5)
-                self.burst_timer = np.random.uniform(1.5, 4.0)
-            else:
-                self.burst_timer = np.random.uniform(0.5, 2.0)
-        # Decay burst
-        self.burst_strength *= 0.95
-        rate = np.clip(base + self.burst_strength, 0.0, 2.0)
-
-        # Map rate to parameters
-        deposit = DEPOSIT_RANGE[0] + rate * (DEPOSIT_RANGE[1] - DEPOSIT_RANGE[0]) * 0.7
-        sense = SENSE_DIST_RANGE[0] + (1.0 - rate * 0.4) * (SENSE_DIST_RANGE[1] - SENSE_DIST_RANGE[0]) * 0.5
-        turn = MOVE_ANGLE_RANGE[0] + rate * 0.3 * (MOVE_ANGLE_RANGE[1] - MOVE_ANGLE_RANGE[0])
-
-        return {
-            "rate": rate,
-            "deposit": deposit,
-            "sense_dist": sense,
-            "move_angle": turn,
-            "burst": self.burst_strength,
-        }
-
-# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def parse_args():
     ap = argparse.ArgumentParser(description="Neural-modulated Physarum simulation")
+    ap.add_argument("--driver", choices=["synthetic", "organoid"], default="synthetic",
+                    help="neural source (organoid replays --data; falls back to synthetic)")
+    ap.add_argument("--data", help="spike file for the organoid driver (.csv/.npz/.h5)")
+    ap.add_argument("--speed", type=float, default=1.0, help="organoid playback speed")
     ap.add_argument("--open-loop", action="store_true",
                     help="start with closed-loop feedback off (toggle with F)")
     ap.add_argument("--gain", type=float, default=FEEDBACK_GAIN,
@@ -285,7 +233,10 @@ def main():
     init_grid()
     phase[None] = 0
 
-    driver = SyntheticNeuralDriver()
+    if args.driver == "organoid":
+        driver = OrganoidDriver(args.data, speed=args.speed)
+    else:
+        driver = SyntheticNeuralDriver()
     loop = ClosedLoopController(gain=args.gain)
     loop.enabled = not args.open_loop
     osc = OSCBridge(args.osc_host, args.osc_port, args.osc_hz) if args.osc else None
