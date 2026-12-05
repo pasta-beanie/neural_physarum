@@ -1,7 +1,9 @@
 taichi>=1.7.0
 numpy>=1.24.0
 psutil>=5.9        # tools/sysmon.py (system-load guardrails)
-# Optional â€” uncomment when adding OSC support
+
+# Optional: needed only for --osc (TouchDesigner bridge)
 # python-osc>=1.8.0
-# Optional — needed only for .nwb / MaxWell .h5 spike files (organoid driver)
+
+# Optional: needed only for .nwb / MaxWell .h5 spike files (organoid driver)
 # h5py>=3.8
