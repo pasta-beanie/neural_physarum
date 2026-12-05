@@ -324,6 +324,8 @@ def parse_args():
     ap.add_argument("--osc-host", default="127.0.0.1")
     ap.add_argument("--osc-port", type=int, default=7000)
     ap.add_argument("--osc-hz", type=float, default=60.0, help="max OSC send rate")
+    ap.add_argument("--realtime", action="store_true",
+                    help="pace simulated time to the wall clock (for headless live OSC)")
     # Unattended / timed runs (see tools/run_timed.py)
     ap.add_argument("--headless", action="store_true",
                     help="no window; use with --seconds (keyboard/mouse controls unavailable)")
@@ -398,6 +400,8 @@ def main():
     sim_frames = 0       # simulated frames, for --record-every and the summary
     saved = 0
     run_start = last_time
+    last_lag_warn = 0.0
+    rt_start = None      # --realtime reference, set after the first frame
 
     print("Neural-Modulated Physarum")
     print(f"Agents: {PARTICLE_N:,} | Grid: {GRID_SIZE}x{GRID_SIZE}"
@@ -466,7 +470,7 @@ def main():
             driver.set_feedback(fb.burst_prob_scale, fb.baseline_offset)
 
             if osc is not None:
-                osc.send_frame(mod, stats, fb, loop.enabled, PARTICLE_N)
+                osc.send_frame(mod, stats, fb, loop.enabled, PARTICLE_N, sim_time)
 
             # Print a status line every 2 simulated seconds (fps in wall time)
             frames += 1
@@ -496,6 +500,24 @@ def main():
         if args.seconds is not None and sim_time >= args.seconds:
             running = False
 
+        # --realtime: keep simulated time in step with the wall clock (headless
+        # runs are otherwise far faster than real time), e.g. for live OSC.
+        if args.realtime and not paused:
+            # The clock starts after the first frame, which JIT-compiles the
+            # kernels (~0.2 s) before anything has been sent. Lag after that is
+            # a real dropped frame and is reported.
+            if rt_start is None:
+                rt_start = time.time() - sim_time
+            ahead = sim_time - (time.time() - rt_start)
+            if ahead > 0:
+                time.sleep(ahead)
+            elif ahead < -0.1 and time.time() - last_lag_warn > 1.0:
+                # The sim can't keep up with real time: frames reach OSC late.
+                print(f"[realtime] WARNING dropped frames: {-ahead * 1000:.0f} ms behind real time")
+                last_lag_warn = time.time()
+
+    if osc is not None:
+        osc.close()
     wall = time.time() - run_start
     print(f"Run summary: {sim_time:.1f} s simulated | {sim_frames} frames | "
           f"mean {sim_frames / wall if wall > 0 else 0:.1f} fps | {saved} frames saved")

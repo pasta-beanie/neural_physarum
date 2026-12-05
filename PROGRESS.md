@@ -233,6 +233,46 @@ seen *spreading*; per-unit groups placed at each unit's array position can.
   frames, so it needs a faster writer.
 - The windowed default run is still unchecked by hand (M0 open question 2).
 
+## M3: Sound
+
+### Iteration 1 (2026-12-05)
+**Plan**: spike-level OSC (`/spikes/counts`, burst start/end), every address documented,
+a test listener in `tools/`, a 30 s run with no dropped-frame warnings.
+
+**Changed**
+- `osc_bridge.py`:
+  - `/spikes/counts seq total c0..cN-1`: per-unit counts *accumulated* between
+    rate-limited sends, so the rate limit never drops spikes; `seq` exposes lost
+    messages.
+  - `/spikes/burst_start id t sync` and `/spikes/burst_end id t duration`: sent
+    immediately when the burst envelope crosses 0.05.
+  - `close()` flushes pending spikes and prints what was sent. Docstring documents
+    every address, the timing caveat and a TouchDesigner OSC In DAT setup.
+- `tools/osc_listener.py`: prints first message per address, burst events,
+  per-second rates; warns `DROPPED` on sequence gaps; checks totals; exit 1 on
+  drops, malformed messages or nothing received.
+- `neural_physarum.py --realtime`: paces headless runs to the wall clock and warns
+  `[realtime] WARNING dropped frames` when more than 100 ms behind. The first try
+  warned once (223 ms) because the clock included the first frame's JIT compile,
+  before anything was sent; the clock now starts after the first frame.
+
+**Verified (measured)**: `out/m3_osc/listener.log`, `out/m3_osc_sim/` (30 s, HO1, speed
+0.5, `--osc --realtime`, 60 fps)
+- Sim: no dropped-frame warnings; bridge sent 1,574 `/spikes/counts` messages
+  carrying 2,558 of 2,558 spikes, 4 bursts, 0 send errors.
+- Listener: all 15 addresses received; `/spikes/counts` seq 0–1573 with 0 dropped,
+  0 malformed, 2,558 spikes, 131 units per message; 4 burst_start + 4 burst_end;
+  wall-clock start→end gaps (~1.25 s) match the simulated burst durations.
+- Peaks: GPU 14%, VRAM 1290 MB, 37 C, RAM 37.9%, CPU 7.8%.
+
+**M3 done.**
+
+**Notes**
+- Continuous addresses arrive at ~52 sends/s, not 60: at exactly 60 fps some frames
+  land inside the rate-limit window. Spike counts are unaffected (accumulated).
+- Burst onsets report low synchrony (0.01–0.03) because they fire at the start of
+  the rise, before units are recruited.
+
 ## Ideas
 - Log-scale or percentile tone mapping so dense trail keeps structure (open question 3).
 - Record frames asynchronously or as raw arrays to cut the recording fps cost.
