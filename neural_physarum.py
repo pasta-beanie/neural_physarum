@@ -346,7 +346,8 @@ def main():
                 frames = 0
                 last_print = now
                 last_print_sim = sim_time
-                print(f"{fps:5.1f} fps | rate {mod['rate']:.2f} | deposit {mod['deposit']:.2f} | "
+                print(f"{fps:5.1f} fps | rate {mod['rate']:.2f} | burst {mod.get('burst', 0.0):.2f} | "
+                      f"sync {mod.get('synchrony', 0.0):.2f} | deposit {mod['deposit']:.2f} | "
                       f"density {stats.mean_density:.2f} | occupancy {stats.occupancy:.2f} | "
                       f"loop err {fb.error:+.2f} burst x{fb.burst_prob_scale:.2f}")
 

@@ -12,6 +12,8 @@ Supported inputs
                     0.01234,17
                     0.01301,4
   .npz          Arrays `spike_times` (seconds) and optional `channels`.
+  .nwb          Spike-sorted units (NWB units table, read with h5py). Tested on
+                DANDI 001603, e.g. sub-HO1 (Sharf et al. 2022, 131 units, 180 s).
   .h5           MaxWell MaxOne/MaxTwo HDF5 (`*.raw.h5`). Sketched below and
                 needs `pip install h5py`. TODO: verify against a real file.
 
@@ -76,6 +78,8 @@ def load_spikes(path: str) -> SpikeData:
         with np.load(path) as z:
             times = np.asarray(z["spike_times"], dtype=np.float64)
             channels = np.asarray(z["channels"]) if "channels" in z else np.zeros(len(times), int)
+    elif lower.endswith(".nwb"):
+        times, channels = _load_nwb_units(path)
     elif lower.endswith((".h5", ".hdf5")):
         times, channels = _load_maxwell_h5(path)
     else:
@@ -103,6 +107,29 @@ def _load_csv(path: str):
     times = data[:, 0].astype(np.float64)
     channels = data[:, 1].astype(np.int64) if data.shape[1] > 1 else np.zeros(len(times), np.int64)
     return times, channels
+
+
+def _load_nwb_units(path: str):
+    """Spike-sorted units from an NWB file's `units` table, read with h5py only.
+
+    NWB stores spike times as one flat array plus a ragged index: unit i owns
+    spike_times[index[i-1]:index[i]]. Each unit becomes one "channel", so the
+    driver's synchrony and (later) per-unit identity work on sorted neurons
+    rather than electrodes. No pynwb needed. Verified on DANDI 001603
+    (curated Kilosort2 units from Sharf et al. 2022).
+    """
+    try:
+        import h5py
+    except ImportError as e:
+        raise ImportError("Reading NWB files needs h5py: pip install h5py") from e
+    with h5py.File(path, "r") as f:
+        if "units/spike_times" not in f:
+            raise ValueError("NWB file has no units/spike_times table")
+        flat = f["units/spike_times"][()].astype(np.float64)
+        ends = f["units/spike_times_index"][()].astype(np.int64)
+    starts = np.concatenate([[0], ends[:-1]])
+    channels = np.repeat(np.arange(len(ends)), ends - starts)
+    return flat, channels
 
 
 def _load_maxwell_h5(path: str):

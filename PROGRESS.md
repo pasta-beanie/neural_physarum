@@ -106,6 +106,58 @@ C and D are threshold-detected multi-unit activity, not spike-sorted.
 
 **Waiting on Ben:** approval to download A/sub-HO1 (24 MB) and install h5py.
 
+### Iteration 2 (2026-12-05): load the real recording (Ben approved download + h5py)
+**Changed**
+- Downloaded `data/dandi_001603/sub-HO1_ses-20250924T002125.nwb` (24,044,512 bytes;
+  size and SHA-256 match DANDI's metadata). Installed h5py 3.16.0 (listed in
+  requirements.txt as optional, like python-osc).
+- `drivers/organoid_driver.py`: `.nwb` loader for the NWB `units` table using h5py
+  only (flat `spike_times` + ragged `spike_times_index`). Each sorted unit becomes one
+  "channel".
+- Status line now also prints `burst` and `sync`.
+
+**What the file is (read from the file itself)**
+- Session "Curated spikes", identifier `HO1_sorted.mat`, experimenter Tal Sharf,
+  UC Santa Barbara, related publication doi:10.1038/s41467-022-32115-4
+  (Sharf et al. 2022, Nat. Commun.). Subject: human brain organoid, 7 months.
+- Kilosort2, band-pass 300–6000 Hz; units removed for ISI violations > 0.3,
+  firing rate < 0.05 Hz and/or SNR < 5.
+- **131 units, 31,756 spikes, 179.2 s** (1 ms raster in the file: 180,000 bins,
+  31,752 spikes; the 4-spike gap fits same-unit spikes sharing a 1 ms bin).
+  Per-unit rate: median 0.52 Hz (0.006–8.1). Unit x/y positions included (M2).
+- Driver features over the full recording: driver rate median 0.35, p95 and max at
+  the 2.00 clip; burst > 0 in 19.1% of 50 ms bins; 77 burst onsets (mean interval
+  2.3 s); synchrony median 0.008, p99 0.41, max 0.58.
+
+**Verified (measured), 30 s headless, 500k agents, fixed dt, record every 60**
+| | `out/m1_synthetic` | `out/m1_real_ho1` |
+|---|---|---|
+| rate (14 status lines) | 0.31–1.47, slow wave | 0.00–2.00, jumps between extremes |
+| burst > 0 | 2 of 14 lines | 3 of 14 lines, all at the 2.00 ceiling |
+| synchrony | always 0.00 | 0.00–0.22 |
+| deposit | 0.77–2.57 | 0.30–3.38 |
+| final frame | jagged star-shaped clusters, lit 41.1% | smooth separate rings, lit 35.4% |
+| fps (with recording) | 327.5 mean | 341.1 mean |
+| peak GPU / VRAM / temp, RAM | 11% / 1311 MB / 34 C, 38.0% | 10% / 1298 MB / 33 C, 38.0% |
+Side by side: `out/m1_compare_synthetic_vs_real_30s.png`.
+
+**M1 done.** Real spikes drive a 30 s headless run that saves frames, and the
+printed rate/burst/synchrony values differ clearly from the synthetic driver.
+
+**Open questions (for M2)**
+4. *Saturation in the mapping.* With this recording the rate sits at the 2.0 clip in
+   ≥5% of bins and burst hits its 2.0 cap at each event, so deposit reaches 3.38
+   (above `DEPOSIT_RANGE` max 2.5). Bursts are flattened into on/off. The
+   normalisation (median of non-zero bins → 0.5) and the clip need revisiting when
+   burst and synchrony get their own mappings.
+5. *Burst detector likely fragments events.* 77 onsets in 179 s (every 2.3 s). Some
+   may be one network burst split into several. Not checked against the paper's
+   burst statistics yet.
+6. *Credit.* MAPPINGS.md should credit Sharf et al. 2022 (recording, Kilosort2
+   curation) and van der Molen et al. 2025 / DANDI 001603 (NWB packaging,
+   CC-BY-4.0). The DANDI 001603 citation lists more authors than I have read; copy it
+   in full from the dandiset page.
+
 ## Ideas
 - Log-scale or percentile tone mapping so dense trail keeps structure (open question 3).
 - Record frames asynchronously or as raw arrays to cut the recording fps cost.
