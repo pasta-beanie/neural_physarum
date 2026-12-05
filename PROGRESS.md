@@ -273,6 +273,78 @@ a test listener in `tools/`, a 30 s run with no dropped-frame warnings.
 - Burst onsets report low synchrony (0.01–0.03) because they fire at the start of
   the rise, before units are recruited.
 
+## M4: The piece
+
+### Iteration 1 (2026-12-05)
+Plan: `--score` JSON (seed, length, options, timed events), `--seed`/`--agents`
+read before `ti.init`, a faster frame writer, full 150 s render, preview MP4,
+MAPPINGS.md. Mid-iteration Ben asked to sonify the agent activity and put it in
+the MP4: added `--log-frames` and `tools/sonify.py`.
+
+**Changes**
+- `scores/organoid_piece.json`: seed 7, 500k agents, 150 s, HO1 at speed 0.5, piece
+  look, every 2nd step recorded (30 fps video). Events: t=0 loop open; t=75 s loop
+  closed and seek the recording to 0, so both halves replay recording 0–37.5 s.
+  Score args are argparse defaults; the command line wins.
+- `--seed` and `--agents` are pre-parsed before `ti.init` (field sizes are fixed at
+  import). `PARTICLE_N` now comes from `--agents` (default 500,000).
+- **Determinism.** The first seeded test was *not* reproducible: frames diverged
+  (3.5% of pixels differed by >8/255 after 10 s, growing). Cause: float atomic
+  adds of deposits land in a varying order, and the trail amplifies the last-bit
+  differences. Fixes:
+  - Deposits and glow accumulate as fixed-point `i32` (1/1024), folded into the
+    trail once per step. Integer adds are order-independent.
+  - Trail stats are reduced per column, then serially, in a fixed order, so the
+    closed loop sees identical values.
+  - Result: two runs per test, frames **bit-identical**. That held for the open
+    loop (`out/m4_seed_a`/`b`, 6 frames over 10 s) and for the closed loop plus
+    seek (`out/m4_seed_c`/`d`, events at 4 s).
+- `frame_writer.py`: stdlib zlib level 1 PNGs on 3 threads. 34 ms vs 192 ms for
+  `ti.tools.imwrite`; round trip identical to the old writer's output.
+- `tools/run_timed.py`: the "sim already running" check matched any process whose
+  command line *mentioned* `neural_physarum.py`, including my own shells. It now
+  matches only Python processes whose script argument is the sim. This is the most
+  likely cause of the two M2 runs that never started.
+- `--log-frames FILE.npz`: per-step unit drive (spikes × loop scale), density,
+  occupancy, rate, burst, loop state.
+- `tools/sonify.py`: one voice per unit/agent group (activity envelope recomputed
+  exactly as in `step()`; pitch from array y, pentatonic; pan from x), plus a noise
+  layer following density and occupancy. 48 kHz stereo WAV, numpy + stdlib.
+- `MAPPINGS.md`, README updated.
+
+**Verified (measured)**
+- fps cost of determinism (30 s, wall-clock dt, no recording):
+  | run | M2 | M4 |
+  |---|---|---|
+  | synthetic | 2159 | 2026 (−6%) |
+  | HO1 units | 1845 | 1700 (−8%) |
+  Both still above the M0 baseline (1588).
+- Full render `out/m4_piece/` (`--allow-long`): 9,000 steps, 4,500 frames, wall
+  117.5 s. Peaks: GPU 61%, VRAM 1294 MB (10.5%), 40 C, RAM 40.9%, CPU 27%. No trips.
+- Preview: `out/m4_piece/organoid_piece_preview.mp4` (H.264, 1080×1080, 30 fps, 150 s,
+  CRF 18, veryfast, 42.7 MB) and `organoid_piece_preview_sound.mp4` (+ AAC 192k).
+  1080×1080 is my assumption for "final resolution" (sim is 1024², scaled up).
+- The activity log run (`out/m4_piece_log`, no recording) printed status lines
+  identical to the video render's, so the sound matches the picture step for step.
+- Sync: audio loudness vs warm-pixel area per frame, r = 0.89. Without a delay the
+  best lag was −2 frames (glow spreads as agents move), so sonify delays audio
+  0.05 s; best lag is now 0 to −1 frame.
+- Open vs closed half (same recording segment): density sd 16.8 → 12.1, max
+  68.4 → 54.5; occupancy 0.306 → 0.341; drive reaching agents −21%; glow area
+  1.35% → 1.60%; burst steps 18.4% in both. Table in MAPPINGS.md.
+- 2M agents, 20 s, wall-clock dt (after the 500k render stayed within soft limits):
+  1215 fps steady. Peaks: GPU 69%, VRAM 1332 MB (10.8%), 45 C, RAM 36.9%. No trips.
+
+**M4 done** pending Ben's review of the preview and MAPPINGS.md.
+
+**Open questions for Ben**
+- The windowed default run (`python neural_physarum.py`, mouse/keys) and Metal have not
+  been checked by hand in this loop. Every change kept the code paths, but this
+  needs a person at the window and a Mac.
+- Sound design choices (pentatonic, 110 Hz base, noise layer) are placeholders.
+  Change them freely; the mapping of unit activity to voice is the fixed part.
+
 ## Ideas
 - Log-scale or percentile tone mapping so dense trail keeps structure (open question 3).
-- Record frames asynchronously or as raw arrays to cut the recording fps cost.
+- ~~Record frames asynchronously~~ (done in M4: frame_writer.py).
+- Live sonification: run sonify's voice model inside a TouchDesigner/SuperCollider patch from `/spikes/counts`.
