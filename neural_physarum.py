@@ -17,6 +17,7 @@ Usage:
   python neural_physarum.py --osc           # also stream to TouchDesigner
   python neural_physarum.py --open-loop     # original open-loop behaviour
   python neural_physarum.py --driver organoid --data spikes.csv   # replay recorded spikes
+  python neural_physarum.py --score scores/organoid_piece.json    # the fixed-seed piece
   python neural_physarum.py --help          # all options
 
 Controls (in window):
@@ -28,7 +29,9 @@ Controls (in window):
 """
 
 import argparse
+import json
 import os
+import sys
 import taichi as ti
 import math
 import time
@@ -38,13 +41,55 @@ import numpy as np
 from closed_loop import ClosedLoopController, TrailStats
 from osc_bridge import OSCBridge
 from drivers import SyntheticNeuralDriver, OrganoidDriver
+from frame_writer import FrameWriter
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-ti.init(arch=ti.gpu)  # Automatically uses CUDA on RTX 4070 or Metal on Mac
+DEFAULT_AGENTS = 500_000      # Scale up on RTX 4070; reduce if needed on Mac
 
-PARTICLE_N = 500_000          # Scale up on RTX 4070; reduce if needed on Mac
+
+def load_score(path):
+    """Read a score file (JSON). See scores/organoid_piece.json for the format:
+    {"seed": int, "seconds": float, "agents": int, "args": {cli option: value},
+     "events": [{"t": seconds, "loop": "open"|"closed", "seek": playback_s}, ...]}
+    """
+    with open(path, encoding="utf-8") as f:
+        score = json.load(f)
+    score.setdefault("args", {})
+    score.setdefault("events", [])
+    score["events"] = sorted(score["events"], key=lambda e: float(e["t"]))
+    return score
+
+
+def _preparse():
+    """Options needed before ti.init / field allocation: --seed, --agents, --score.
+
+    Field sizes are fixed at import, so the agent count (and the random seed,
+    which ti.init takes) must be known first. A score can supply both; command
+    line values win.
+    """
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--seed", type=int, default=None)
+    pre.add_argument("--agents", type=int, default=None)
+    pre.add_argument("--score", default=None)
+    known, _ = pre.parse_known_args(sys.argv[1:])
+    score = load_score(known.score) if known.score else None
+    seed = known.seed if known.seed is not None else (score or {}).get("seed")
+    agents = known.agents or (score or {}).get("agents") or DEFAULT_AGENTS
+    return seed, int(agents), score
+
+
+SEED, PARTICLE_N, SCORE = _preparse()
+if SEED is not None:
+    # Seeds Taichi's per-thread RNG (agent init, random turns, tethering) and
+    # numpy (synthetic driver). GPU float atomics still add deposits in a
+    # varying order, so runs match closely but not bit for bit (PROGRESS M4).
+    ti.init(arch=ti.gpu, random_seed=SEED)
+    np.random.seed(SEED)
+else:
+    ti.init(arch=ti.gpu)  # Automatically uses CUDA on RTX 4070 or Metal on Mac
+
 GRID_SIZE = 1024
 SENSE_ANGLE = 0.3 * math.pi
 SENSE_DIST_BASE = 5.0
@@ -73,6 +118,13 @@ GLOW_DECAY = 0.80             # per-step decay of the glow layer (fast: shows "n
 GLOW_SCALE = 0.35             # glow value -> display brightness
 TONE_REF = 150.0              # "piece" look: trail value that maps to full brightness (log)
 
+# Deposits and glow are accumulated as fixed-point integers. Float atomic adds
+# from many agents into one cell land in a different order on every run, and
+# the trail amplifies those last-bit differences, so a seeded run could not be
+# reproduced. Integer addition is exact in any order. 1/1024 resolution; a cell
+# would need >100k agents in one step to overflow.
+FIXED_SCALE = 1024.0
+
 # ---------------------------------------------------------------------------
 # Fields
 # ---------------------------------------------------------------------------
@@ -97,18 +149,21 @@ unit_pos = ti.Vector.field(2, dtype=ti.f32, shape=MAX_UNITS)  # 0..1 grid coords
 unit_counts = ti.field(dtype=ti.f32, shape=MAX_UNITS)         # uploaded each frame
 unit_act = ti.field(dtype=ti.f32, shape=MAX_UNITS)            # decaying envelope
 glow = ti.field(dtype=ti.f32, shape=(GRID_SIZE, GRID_SIZE))
+dep_acc = ti.field(dtype=ti.i32, shape=(GRID_SIZE, GRID_SIZE))   # fixed-point deposits this step
+glow_acc = ti.field(dtype=ti.i32, shape=(GRID_SIZE, GRID_SIZE))  # fixed-point glow this step
 n_units = ti.field(dtype=ti.i32, shape=())
 tether_prob = ti.field(dtype=ti.f32, shape=())
 unit_gain = ti.field(dtype=ti.f32, shape=())
 look = ti.field(dtype=ti.i32, shape=())                       # 0 classic, 1 piece
 
-# Trail statistics (reduced on the GPU, read back as two scalars per frame).
-# Keep these 0-D: Taichi only turns `+=` on a 0-D field into a fast GPU
-# reduction; on an element of a 1-D field it became ~1M contended atomics and
-# the sim ran ~4x slower. Two scalar reads also measured faster than one
-# to_numpy() of a 2-element field (M2 notes in PROGRESS.md).
+# Trail statistics, read back as two scalars per frame (two scalar reads
+# measured faster than one to_numpy() of a small field; M2 notes in PROGRESS.md).
+# Summed per column, then serially over columns, in a fixed order, so the
+# closed loop sees bit-identical values on every run with the same seed.
 trail_sum = ti.field(dtype=ti.f32, shape=())
 occupied_cells = ti.field(dtype=ti.i32, shape=())
+col_sum = ti.field(dtype=ti.f32, shape=GRID_SIZE)
+col_occ = ti.field(dtype=ti.i32, shape=GRID_SIZE)
 
 # ---------------------------------------------------------------------------
 # Kernels
@@ -141,6 +196,8 @@ def init_grid():
         food[I] = 0.0
     for I in ti.grouped(glow):
         glow[I] = 0.0
+        dep_acc[I] = 0
+        glow_acc[I] = 0
     for u in unit_act:
         unit_act[u] = 0.0
 
@@ -213,12 +270,17 @@ def step(dep: ti.f32, sdist: ti.f32, mang: ti.f32):
         # Deposit
         ix = int(new_pos[0])
         iy = int(new_pos[1])
-        grid[np_, ix, iy] += dep_i
+        ti.atomic_add(dep_acc[ix, iy], ti.cast(dep_i * FIXED_SCALE + 0.5, ti.i32))
         if act > 0.001:
-            glow[ix, iy] += act
+            ti.atomic_add(glow_acc[ix, iy], ti.cast(act * FIXED_SCALE + 0.5, ti.i32))
 
         position[i] = new_pos
         heading[i] = ang
+
+    # Fold this step's fixed-point deposits into the trail buffer
+    for i, j in ti.ndrange(GRID_SIZE, GRID_SIZE):
+        grid[np_, i, j] += dep_acc[i, j] / FIXED_SCALE
+        dep_acc[i, j] = 0
 
     # Diffuse + evaporate into the other buffer
     for i, j in ti.ndrange(GRID_SIZE, GRID_SIZE):
@@ -230,7 +292,8 @@ def step(dep: ti.f32, sdist: ti.f32, mang: ti.f32):
                 nj = (j + dj) % GRID_SIZE
                 total += grid[np_, ni, nj]
         grid[p, i, j] = (total / 9.0) * EVAPORATION
-        glow[i, j] *= GLOW_DECAY
+        glow[i, j] = (glow[i, j] + glow_acc[i, j] / FIXED_SCALE) * GLOW_DECAY
+        glow_acc[i, j] = 0
 
     phase[None] = np_
 
@@ -247,19 +310,33 @@ def add_food(x: ti.i32, y: ti.i32, amount: ti.f32):
 
 @ti.kernel
 def compute_trail_stats(threshold: ti.f32):
-    """Parallel reduction over the displayed trail buffer.
+    """Deterministic reduction over the displayed trail buffer.
 
-    Taichi turns the `+=` on a scalar field inside a top-level loop into an
-    efficient GPU reduction, so this costs well under a millisecond at 1024^2.
+    One thread per column sums it serially (inner loops are serial in Taichi),
+    then one thread adds the columns in order. A parallel `+=` reduction is
+    faster but adds in a varying order, so the float sum differed in the last
+    bits from run to run and the closed loop amplified it.
     """
-    trail_sum[None] = 0.0
-    occupied_cells[None] = 0
     p = phase[None]
-    for i, j in ti.ndrange(GRID_SIZE, GRID_SIZE):
-        v = grid[p, i, j]
-        trail_sum[None] += v
-        if v > threshold:
-            occupied_cells[None] += 1
+    for j in range(GRID_SIZE):
+        s = 0.0
+        c = 0
+        for i in range(GRID_SIZE):
+            v = grid[p, i, j]
+            s += v
+            if v > threshold:
+                c += 1
+        col_sum[j] = s
+        col_occ[j] = c
+    ti.loop_config(serialize=True)
+    for _ in range(1):
+        total = 0.0
+        count = 0
+        for j in range(GRID_SIZE):
+            total += col_sum[j]
+            count += col_occ[j]
+        trail_sum[None] = total
+        occupied_cells[None] = count
 
 @ti.kernel
 def render_trail():
@@ -304,6 +381,11 @@ def read_trail_stats() -> TrailStats:
 # ---------------------------------------------------------------------------
 def parse_args():
     ap = argparse.ArgumentParser(description="Neural-modulated Physarum simulation")
+    ap.add_argument("--score", default=None, metavar="FILE",
+                    help="JSON score: seed, length, options and timed events (loop on/off, seek)")
+    ap.add_argument("--seed", type=int, default=None, help="random seed (Taichi + numpy)")
+    ap.add_argument("--agents", type=int, default=DEFAULT_AGENTS,
+                    help=f"number of agents (default {DEFAULT_AGENTS:,})")
     ap.add_argument("--driver", choices=["synthetic", "organoid"], default="synthetic",
                     help="neural source (organoid replays --data; falls back to synthetic)")
     ap.add_argument("--data", help="spike file for the organoid driver (.csv/.npz/.h5)")
@@ -335,9 +417,17 @@ def parse_args():
                     help="save frames as PNG into DIR")
     ap.add_argument("--record-every", type=int, default=10, metavar="K",
                     help="with --record, save every K-th simulated frame (default 10)")
+    ap.add_argument("--log-frames", metavar="FILE.npz", default=None,
+                    help="save per-step activity (unit drive, trail stats, loop state) "
+                         "for tools/sonify.py")
     ap.add_argument("--fixed-dt", type=float, default=None, metavar="SECONDS",
                     help="simulated seconds per step; default 1/60 when --headless or "
                          "--record, else wall clock. 0 forces wall clock.")
+    if SCORE is not None:
+        # Score options become defaults; anything on the command line still wins
+        ap.set_defaults(**{k.replace("-", "_"): v for k, v in SCORE["args"].items()})
+        if "seconds" in SCORE:
+            ap.set_defaults(seconds=float(SCORE["seconds"]))
     args = ap.parse_args()
     if args.headless and args.seconds is None:
         ap.error("--headless needs --seconds so the run always ends")
@@ -350,6 +440,18 @@ def parse_args():
         args.fixed_dt = 1.0 / 60.0 if (args.headless or args.record) else 0.0
     return args
 
+def apply_event(ev, loop, driver, sim_time):
+    """Apply one score event: switch the closed loop, seek the recording."""
+    msg = []
+    if "loop" in ev:
+        loop.enabled = ev["loop"] == "closed"
+        msg.append(f"loop {'closed' if loop.enabled else 'open'}")
+    if "seek" in ev and getattr(driver, "fallback", None) is None and hasattr(driver, "loop_s"):
+        driver.t = float(ev["seek"]) % driver.loop_s
+        msg.append(f"seek recording to {driver.t:.1f} s")
+    print(f"[score] t={sim_time:.2f} s: " + (", ".join(msg) if msg else "no-op"))
+
+
 def main():
     args = parse_args()
 
@@ -357,8 +459,10 @@ def main():
     # frames are only rendered when they are being recorded.
     gui = None if args.headless else ti.GUI(
         "Neural-Modulated Physarum", res=(GRID_SIZE, GRID_SIZE), fast_gui=True)
+    writer = None
     if args.record:
         os.makedirs(args.record, exist_ok=True)
+        writer = FrameWriter()   # PNG encoding on background threads
 
     if args.driver == "organoid":
         driver = OrganoidDriver(args.data, speed=args.speed)
@@ -390,6 +494,15 @@ def main():
     loop.enabled = not args.open_loop
     osc = OSCBridge(args.osc_host, args.osc_port, args.osc_hz) if args.osc else None
 
+    # Per-step activity log (--log-frames): what the agents were driven by and
+    # what the trail did, one row per simulated step. Small: ~0.5 KB a step.
+    log = {"t": [], "unit_drive": [], "density": [], "occupancy": [], "rate": [],
+           "burst": [], "loop": []} if args.log_frames else None
+
+    # Score events, applied in time order as simulated time passes them
+    events = list(SCORE["events"]) if SCORE is not None else []
+    next_event = 0
+
     paused = False
     running = True
     last_time = time.time()
@@ -407,6 +520,10 @@ def main():
     print(f"Agents: {PARTICLE_N:,} | Grid: {GRID_SIZE}x{GRID_SIZE}"
           + (" | headless" if args.headless else ""))
     print(f"Closed loop: {'on' if loop.enabled else 'off'} (gain {loop.gain})")
+    if SCORE is not None:
+        print(f"Score: {args.score} | seed {SEED} | {len(events)} events")
+    elif SEED is not None:
+        print(f"Seed: {SEED}")
     if nu > 0:
         print(f"Units: {nu} groups of ~{PARTICLE_N // nu:,} agents | tether {tether_prob[None]:g}/step | "
               f"unit gain {unit_gain[None]:g} | look {args.look}")
@@ -445,6 +562,10 @@ def main():
                 add_food(int(mx * GRID_SIZE), int(my * GRID_SIZE), 5.0)
 
         if not paused:
+            # Score events due at the start of this step
+            while next_event < len(events) and sim_time >= float(events[next_event]["t"]) - 1e-9:
+                apply_event(events[next_event], loop, driver, sim_time)
+                next_event += 1
             sim_time += dt
             sim_frames += 1
             # Update neural modulation
@@ -472,6 +593,18 @@ def main():
             if osc is not None:
                 osc.send_frame(mod, stats, fb, loop.enabled, PARTICLE_N, sim_time)
 
+            if log is not None:
+                drive = np.zeros(nu, dtype=np.float32)
+                if nu > 0:
+                    drive[:] = (mod["unit_counts"] * mod.get("unit_drive_scale", 1.0))[:nu]
+                log["t"].append(sim_time)
+                log["unit_drive"].append(drive)
+                log["density"].append(stats.mean_density)
+                log["occupancy"].append(stats.occupancy)
+                log["rate"].append(mod["rate"])
+                log["burst"].append(mod.get("burst", 0.0))
+                log["loop"].append(loop.enabled)
+
             # Print a status line every 2 simulated seconds (fps in wall time)
             frames += 1
             if sim_time - last_print_sim >= 2.0:
@@ -491,7 +624,7 @@ def main():
         if gui is not None or record_now:
             render_trail()
         if record_now:
-            ti.tools.imwrite(display, os.path.join(args.record, f"frame_{sim_frames:06d}.png"))
+            writer.submit(os.path.join(args.record, f"frame_{sim_frames:06d}.png"), display.to_numpy())
             saved += 1
         if gui is not None:
             gui.set_image(display)
@@ -518,6 +651,17 @@ def main():
 
     if osc is not None:
         osc.close()
+    if writer is not None:
+        writer.close()          # wait for the last frames to reach disk
+    if log is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(args.log_frames)), exist_ok=True)
+        sites = getattr(driver, "unit_positions", None)
+        np.savez_compressed(
+            args.log_frames,
+            **{k: np.asarray(v, dtype=np.float32) for k, v in log.items()},
+            unit_pos=np.asarray(sites if sites is not None else np.zeros((0, 2)), dtype=np.float32),
+            unit_act_decay=UNIT_ACT_DECAY, dt=args.fixed_dt, agents=PARTICLE_N)
+        print(f"Activity log: {len(log['t'])} steps -> {args.log_frames}")
     wall = time.time() - run_start
     print(f"Run summary: {sim_time:.1f} s simulated | {sim_frames} frames | "
           f"mean {sim_frames / wall if wall > 0 else 0:.1f} fps | {saved} frames saved")
