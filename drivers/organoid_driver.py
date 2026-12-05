@@ -59,6 +59,9 @@ from .synthetic_driver import SyntheticNeuralDriver
 class SpikeData:
     times: np.ndarray      # spike times in seconds, sorted, starting near 0
     channels: np.ndarray   # channel id per spike (all 0 if unknown)
+    # Optional (n_channels, 2) positions in micrometres on the array, indexed by
+    # channel id. NWB unit tables provide x_pos/y_pos; other formats leave None.
+    positions: np.ndarray | None = None
 
     @property
     def duration(self) -> float:
@@ -72,6 +75,7 @@ class SpikeData:
 def load_spikes(path: str) -> SpikeData:
     """Load spike times from CSV/TXT, NPZ or MaxWell HDF5."""
     lower = path.lower()
+    positions = None
     if lower.endswith((".csv", ".txt")):
         times, channels = _load_csv(path)
     elif lower.endswith(".npz"):
@@ -79,7 +83,7 @@ def load_spikes(path: str) -> SpikeData:
             times = np.asarray(z["spike_times"], dtype=np.float64)
             channels = np.asarray(z["channels"]) if "channels" in z else np.zeros(len(times), int)
     elif lower.endswith(".nwb"):
-        times, channels = _load_nwb_units(path)
+        times, channels, positions = _load_nwb_units(path)
     elif lower.endswith((".h5", ".hdf5")):
         times, channels = _load_maxwell_h5(path)
     else:
@@ -91,7 +95,7 @@ def load_spikes(path: str) -> SpikeData:
     order = np.argsort(times, kind="stable")
     times = times[order] - times[order][0]  # start the replay at the first spike
     channels = channels[order].astype(np.int64)
-    return SpikeData(times, channels)
+    return SpikeData(times, channels, positions)
 
 
 def _load_csv(path: str):
@@ -127,9 +131,12 @@ def _load_nwb_units(path: str):
             raise ValueError("NWB file has no units/spike_times table")
         flat = f["units/spike_times"][()].astype(np.float64)
         ends = f["units/spike_times_index"][()].astype(np.int64)
+        positions = None
+        if "units/x_pos" in f and "units/y_pos" in f:
+            positions = np.column_stack([f["units/x_pos"][()], f["units/y_pos"][()]]).astype(np.float64)
     starts = np.concatenate([[0], ends[:-1]])
     channels = np.repeat(np.arange(len(ends)), ends - starts)
-    return flat, channels
+    return flat, channels, positions
 
 
 def _load_maxwell_h5(path: str):
@@ -185,15 +192,19 @@ def compute_features(spikes: SpikeData, bin_s: float = 0.05, smooth_s: float = 0
     # Population rate in Hz per active channel, lightly smoothed
     rate_hz = _smooth(counts / bin_s / n_active, int(round(smooth_s / bin_s)))
 
-    # Normalise so a typical moment sits at the synthetic driver's resting 0.5
+    # Normalise so a typical moment sits near the synthetic driver's resting 0.5,
+    # then compress: organoid bursts reach ~30x the median rate (HO1), so a
+    # linear map with a hard clip flattened every burst to 2.0 (M1). log1p +
+    # tanh keeps quiet periods near 0.5 and big vs small bursts distinguishable
+    # (x=1 -> 0.48, x=8 -> 1.29, x=32 -> 1.68), never exceeding 2.
     ref = np.median(rate_hz[rate_hz > 0]) if np.any(rate_hz > 0) else 1.0
-    rate = np.clip(0.5 * rate_hz / ref, 0.0, 2.0)
+    rate = 2.0 * np.tanh(0.35 * np.log1p(rate_hz / ref))
 
     # Robust burst threshold: median + k * MAD (insensitive to the bursts themselves)
     med = np.median(rate_hz)
     mad = np.median(np.abs(rate_hz - med)) * 1.4826 + 1e-9
     thresh = med + burst_k * mad
-    burst = np.clip((rate_hz - thresh) / max(thresh, 1e-9), 0.0, 2.0)
+    burst = 2.0 * np.tanh(0.25 * np.maximum(rate_hz - thresh, 0.0) / max(thresh, 1e-9))
 
     # Synchrony: distinct channels firing in each bin / active channels
     _, ch_idx = np.unique(spikes.channels, return_inverse=True)
@@ -231,6 +242,9 @@ class OrganoidDriver:
         self.burst_gain = 1.0
         self.fallback: SyntheticNeuralDriver | None = None
         self.source = "synthetic"
+        # Per-unit identity (M2). n_units == 0 means "no unit data" (fallback).
+        self.n_units = 0
+        self.unit_positions: np.ndarray | None = None  # (n_units, 2) in 0..1
 
         if not path:
             print("[organoid] No data file given; using synthetic driver.")
@@ -251,9 +265,18 @@ class OrganoidDriver:
         self.source = os.path.basename(path)
         self.n_bins = len(self.features["rate"])
         self.loop_s = self.n_bins * self.features["bin_s"]
+
+        # Per-unit spike stream: unit index 0..n_units-1 for every spike, so
+        # update() can count each unit's spikes in the frame's playback window.
+        unit_ids, self.unit_of_spike = np.unique(spikes.channels, return_inverse=True)
+        self.n_units = len(unit_ids)
+        self.spike_times = spikes.times
+        if spikes.positions is not None and len(spikes.positions) > unit_ids.max():
+            self.unit_positions = normalise_positions(spikes.positions[unit_ids])
+
         print(f"[organoid] {self.source}: {len(spikes.times):,} spikes, "
-              f"{spikes.n_channels} channels, {spikes.duration:.1f}s "
-              f"(looping, speed x{speed})")
+              f"{self.n_units} units{' with positions' if self.unit_positions is not None else ''}, "
+              f"{spikes.duration:.1f}s (looping, speed x{speed})")
 
     def set_feedback(self, burst_prob_scale: float = 1.0, baseline_offset: float = 0.0):
         """Closed-loop hook.
@@ -268,6 +291,12 @@ class OrganoidDriver:
             return
         self.burst_gain = burst_prob_scale
         self.baseline_offset = baseline_offset
+
+    def _unit_counts(self, t0: float, t1: float) -> np.ndarray:
+        """Spikes per unit with t0 <= time < t1 (playback seconds)."""
+        i0 = np.searchsorted(self.spike_times, t0, side="left")
+        i1 = np.searchsorted(self.spike_times, t1, side="left")
+        return np.bincount(self.unit_of_spike[i0:i1], minlength=self.n_units).astype(np.float32)
 
     def _sample(self, key: str) -> float:
         """Linear interpolation of a feature at the current playback time."""
@@ -285,7 +314,16 @@ class OrganoidDriver:
             out["source"] = self.source
             return out
 
-        self.t = (self.t + dt * self.speed) % self.loop_s
+        # Advance playback, counting each unit's spikes in [t_prev, t_new),
+        # including across the loop seam. speed < 1 stretches time: the same
+        # spikes are spread over more frames (GOAL_LOOP M2 time stretch).
+        t_prev = self.t
+        t_new = t_prev + dt * self.speed
+        counts = self._unit_counts(t_prev, min(t_new, self.loop_s))
+        if t_new >= self.loop_s:
+            counts += self._unit_counts(0.0, t_new - self.loop_s)
+        self.t = t_new % self.loop_s
+
         rate = self._sample("rate")
         burst = self._sample("burst")
         synchrony = self._sample("synchrony")
@@ -301,8 +339,22 @@ class OrganoidDriver:
             "synchrony": synchrony,
             "source": self.source,
             "playback_s": self.t,
+            # Per-unit spike counts this frame (raw, for OSC) and the closed-loop
+            # gain the simulation applies when the counts drive agent groups.
+            "unit_counts": counts,
+            "unit_drive_scale": self.burst_gain,
         }
 
+
+def normalise_positions(pos: np.ndarray, margin: float = 0.1) -> np.ndarray:
+    """Fit array positions (micrometres) into [margin, 1-margin]^2, keeping the
+    aspect ratio and centring the shorter axis. Returns (n, 2) floats in 0..1."""
+    lo = pos.min(axis=0)
+    span = np.maximum(pos.max(axis=0) - lo, 1e-9)
+    scale = (1.0 - 2 * margin) / span.max()
+    out = (pos - lo) * scale
+    out += (1.0 - span * scale) / 2.0  # centre each axis
+    return out
 
 # ---------------------------------------------------------------------------
 # Example data + CLI

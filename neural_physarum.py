@@ -33,6 +33,8 @@ import taichi as ti
 import math
 import time
 
+import numpy as np
+
 from closed_loop import ClosedLoopController, TrailStats
 from osc_bridge import OSCBridge
 from drivers import SyntheticNeuralDriver, OrganoidDriver
@@ -57,6 +59,20 @@ DEPOSIT_BASE = 1.0
 OCCUPANCY_THRESHOLD = 1.0     # trail value above which a cell counts as "occupied"
 FEEDBACK_GAIN = 1.5           # >0 stabilising, <0 runaway; see closed_loop.py
 
+# Per-unit identity (M2): each recorded unit owns a group of agents, tethered
+# near the unit's position on the recording array. Its spikes boost that group's
+# deposit and light an "activity glow" layer. Inactive without unit data, so the
+# default synthetic run is unchanged.
+MAX_UNITS = 512               # field capacity; more units are folded modulo
+UNIT_ACT_DECAY = 0.90         # per-step decay of a unit's activity envelope (~160 ms at 60 fps)
+UNIT_GAIN = 3.0               # deposit multiplier at full unit activity: dep * (1 + gain)
+TETHER_PROB = 0.0015          # per-step chance an agent respawns at home (~11 s mean life);
+                              # higher keeps groups local but turns networks into clouds
+HOME_SIGMA = 0.035            # scatter of an agent's home around its unit (fraction of grid)
+GLOW_DECAY = 0.80             # per-step decay of the glow layer (fast: shows "now")
+GLOW_SCALE = 0.35             # glow value -> display brightness
+TONE_REF = 150.0              # "piece" look: trail value that maps to full brightness (log)
+
 # ---------------------------------------------------------------------------
 # Fields
 # ---------------------------------------------------------------------------
@@ -65,10 +81,9 @@ position = ti.Vector.field(2, dtype=ti.f32, shape=PARTICLE_N)
 heading = ti.field(dtype=ti.f32, shape=PARTICLE_N)
 phase = ti.field(dtype=ti.i32, shape=())
 
-# Modulation parameters (updated from CPU each frame)
-deposit_strength = ti.field(dtype=ti.f32, shape=())
-sense_dist = ti.field(dtype=ti.f32, shape=())
-move_angle = ti.field(dtype=ti.f32, shape=())
+# Modulation parameters (deposit, sense distance, turn angle) are passed to
+# step() as kernel arguments each frame. Writing them into 0-D fields instead
+# cost one extra kernel launch each (~70 us on Windows/CUDA), ~0.2 ms a frame.
 
 # Optional food attractant field (mouse clicks)
 food = ti.field(dtype=ti.f32, shape=(GRID_SIZE, GRID_SIZE))
@@ -76,17 +91,46 @@ food = ti.field(dtype=ti.f32, shape=(GRID_SIZE, GRID_SIZE))
 # RGB image shown in the window (written by render_trail)
 display = ti.Vector.field(3, dtype=ti.f32, shape=(GRID_SIZE, GRID_SIZE))
 
-# Trail statistics (reduced on the GPU, read back as two scalars per frame)
+# Per-unit identity
+agent_unit = ti.field(dtype=ti.i32, shape=PARTICLE_N)          # -1 = no unit
+unit_pos = ti.Vector.field(2, dtype=ti.f32, shape=MAX_UNITS)  # 0..1 grid coords
+unit_counts = ti.field(dtype=ti.f32, shape=MAX_UNITS)         # uploaded each frame
+unit_act = ti.field(dtype=ti.f32, shape=MAX_UNITS)            # decaying envelope
+glow = ti.field(dtype=ti.f32, shape=(GRID_SIZE, GRID_SIZE))
+n_units = ti.field(dtype=ti.i32, shape=())
+tether_prob = ti.field(dtype=ti.f32, shape=())
+unit_gain = ti.field(dtype=ti.f32, shape=())
+look = ti.field(dtype=ti.i32, shape=())                       # 0 classic, 1 piece
+
+# Trail statistics (reduced on the GPU, read back as two scalars per frame).
+# Keep these 0-D: Taichi only turns `+=` on a 0-D field into a fast GPU
+# reduction; on an element of a 1-D field it became ~1M contended atomics and
+# the sim ran ~4x slower. Two scalar reads also measured faster than one
+# to_numpy() of a 2-element field (M2 notes in PROGRESS.md).
 trail_sum = ti.field(dtype=ti.f32, shape=())
 occupied_cells = ti.field(dtype=ti.i32, shape=())
 
 # ---------------------------------------------------------------------------
 # Kernels
 # ---------------------------------------------------------------------------
+@ti.func
+def home_position(u):
+    """Random point near unit u's site (wrapped onto the torus)."""
+    p = (unit_pos[u] + ti.Vector([ti.randn(), ti.randn()]) * HOME_SIGMA) * GRID_SIZE
+    return ti.Vector([p[0] % GRID_SIZE, p[1] % GRID_SIZE])
+
 @ti.kernel
 def init_agents():
+    nu = n_units[None]
     for i in range(PARTICLE_N):
-        position[i] = ti.Vector([ti.random(), ti.random()]) * GRID_SIZE
+        if nu > 0:
+            # Agents are dealt to units round-robin: ~PARTICLE_N / n_units each
+            u = i % nu
+            agent_unit[i] = u
+            position[i] = home_position(u)
+        else:
+            agent_unit[i] = -1
+            position[i] = ti.Vector([ti.random(), ti.random()]) * GRID_SIZE
         heading[i] = ti.random() * 2 * math.pi
 
 @ti.kernel
@@ -95,6 +139,10 @@ def init_grid():
         grid[I] = 0.0
     for I in ti.grouped(food):
         food[I] = 0.0
+    for I in ti.grouped(glow):
+        glow[I] = 0.0
+    for u in unit_act:
+        unit_act[u] = 0.0
 
 @ti.func
 def sense(pos, angle, dist):
@@ -110,12 +158,19 @@ def sense(pos, angle, dist):
     return grid[phase[None], ix, iy] + food[ix, iy] * 2.0
 
 @ti.kernel
-def step():
+def step(dep: ti.f32, sdist: ti.f32, mang: ti.f32):
     p = phase[None]
     np_ = 1 - p
-    dep = deposit_strength[None]
-    sdist = sense_dist[None]
-    mang = move_angle[None]
+    nu = n_units[None]
+    tp = tether_prob[None]
+    ug = unit_gain[None]
+
+    # Unit activity envelopes: decay, then add this frame's spikes. Counts are
+    # cleared after use, so the CPU only uploads on frames that have spikes
+    # (each upload costs ~0.2 ms of CPU, comparable to a whole step).
+    for u in range(nu):
+        unit_act[u] = unit_act[u] * UNIT_ACT_DECAY + unit_counts[u]
+        unit_counts[u] = 0.0
 
     for i in range(PARTICLE_N):
         pos = position[i]
@@ -143,10 +198,24 @@ def step():
         new_pos[0] = new_pos[0] % GRID_SIZE
         new_pos[1] = new_pos[1] % GRID_SIZE
 
+        # Per-unit identity: this agent's unit scales its deposit and lights
+        # the glow layer; tethering occasionally returns it to its unit's site.
+        dep_i = dep
+        act = 0.0
+        u = agent_unit[i]
+        if u >= 0:
+            act = ti.tanh(unit_act[u])          # soft 0..1, no hard cap
+            dep_i = dep * (1.0 + ug * act)
+            if ti.random() < tp:
+                new_pos = home_position(u)
+                ang = ti.random() * 2 * math.pi
+
         # Deposit
         ix = int(new_pos[0])
         iy = int(new_pos[1])
-        grid[np_, ix, iy] += dep
+        grid[np_, ix, iy] += dep_i
+        if act > 0.001:
+            glow[ix, iy] += act
 
         position[i] = new_pos
         heading[i] = ang
@@ -161,6 +230,7 @@ def step():
                 nj = (j + dj) % GRID_SIZE
                 total += grid[np_, ni, nj]
         grid[p, i, j] = (total / 9.0) * EVAPORATION
+        glow[i, j] *= GLOW_DECAY
 
     phase[None] = np_
 
@@ -193,11 +263,33 @@ def compute_trail_stats(threshold: ti.f32):
 
 @ti.kernel
 def render_trail():
-    """Same tone mapping as before (x0.8, clamp to 1), as grayscale RGB."""
+    """Tone-map the trail and add the unit-activity glow.
+
+    classic (look 0): trail x0.8 clamped, grayscale; identical to before when
+        there is no unit data (glow stays 0).
+    piece (look 1): log tone map so dense trail keeps structure instead of
+        saturating to white, cool trail colour, warm glow where units fire.
+    """
     p = phase[None]
+    lk = look[None]
     for i, j in display:
-        v = ti.min(grid[p, i, j] * 0.8, 1.0)
-        display[i, j] = ti.Vector([v, v, v])
+        t = grid[p, i, j]
+        # Soft halo: average the glow over a sparse 5x5 cross so thin active
+        # veins read as lit regions (render-time only; the sim is unaffected).
+        gs = glow[i, j] * 2.0
+        for k in ti.static([-2, 2]):
+            gs += glow[(i + k) % GRID_SIZE, j] + glow[i, (j + k) % GRID_SIZE]
+        g = ti.min(gs / 6.0 * GLOW_SCALE * 1.5, 1.0)
+        warm = ti.Vector([1.0, 0.55, 0.18])
+        if lk == 0:
+            v = ti.min(t * 0.8, 1.0)
+            display[i, j] = ti.min(ti.Vector([v, v, v]) + g * warm, 1.0)
+        else:
+            # Blend (not add) the glow over the trail, so firing regions turn
+            # warm instead of washing out to white where the trail is bright.
+            v = ti.min(ti.log(1.0 + t) / ti.log(1.0 + TONE_REF), 1.0)
+            cool = ti.Vector([0.55, 0.68, 0.92])
+            display[i, j] = (1.0 - g) * v * cool + g * warm
 
 def read_trail_stats() -> TrailStats:
     compute_trail_stats(OCCUPANCY_THRESHOLD)
@@ -215,7 +307,15 @@ def parse_args():
     ap.add_argument("--driver", choices=["synthetic", "organoid"], default="synthetic",
                     help="neural source (organoid replays --data; falls back to synthetic)")
     ap.add_argument("--data", help="spike file for the organoid driver (.csv/.npz/.h5)")
-    ap.add_argument("--speed", type=float, default=1.0, help="organoid playback speed")
+    ap.add_argument("--speed", type=float, default=1.0,
+                    help="organoid playback speed; below 1 stretches time (0.5 = half speed)")
+    ap.add_argument("--look", choices=["classic", "piece"], default="classic",
+                    help="classic: original grayscale; piece: log tone map + coloured unit glow")
+    ap.add_argument("--tether", type=float, default=None,
+                    help=f"per-step respawn chance at a unit's site (default {TETHER_PROB} "
+                         "with unit data, 0 otherwise)")
+    ap.add_argument("--unit-gain", type=float, default=UNIT_GAIN,
+                    help="deposit boost of a unit's agents at full activity")
     ap.add_argument("--open-loop", action="store_true",
                     help="start with closed-loop feedback off (toggle with F)")
     ap.add_argument("--gain", type=float, default=FEEDBACK_GAIN,
@@ -257,14 +357,33 @@ def main():
         "Neural-Modulated Physarum", res=(GRID_SIZE, GRID_SIZE), fast_gui=True)
     if args.record:
         os.makedirs(args.record, exist_ok=True)
-    init_agents()
-    init_grid()
-    phase[None] = 0
 
     if args.driver == "organoid":
         driver = OrganoidDriver(args.data, speed=args.speed)
     else:
         driver = SyntheticNeuralDriver()
+
+    # Per-unit identity: upload unit sites before agents are dealt to units
+    nu = min(getattr(driver, "n_units", 0), MAX_UNITS)
+    unit_buf = np.zeros(MAX_UNITS, dtype=np.float32)   # reused every frame
+    if nu > 0:
+        pos = getattr(driver, "unit_positions", None)
+        if pos is None:  # units without array positions: spread them out
+            pos = np.random.default_rng(0).uniform(0.1, 0.9, size=(nu, 2))
+        site_buf = np.zeros((MAX_UNITS, 2), dtype=np.float32)
+        site_buf[:nu] = pos[:nu]
+        unit_pos.from_numpy(site_buf)
+        if driver.n_units > MAX_UNITS:
+            print(f"[units] {driver.n_units} units > {MAX_UNITS}; extra units folded modulo")
+    n_units[None] = nu
+    tether_prob[None] = (args.tether if args.tether is not None else TETHER_PROB) if nu > 0 else 0.0
+    unit_gain[None] = args.unit_gain
+    look[None] = 1 if args.look == "piece" else 0
+
+    init_agents()
+    init_grid()
+    phase[None] = 0
+
     loop = ClosedLoopController(gain=args.gain)
     loop.enabled = not args.open_loop
     osc = OSCBridge(args.osc_host, args.osc_port, args.osc_hz) if args.osc else None
@@ -284,6 +403,9 @@ def main():
     print(f"Agents: {PARTICLE_N:,} | Grid: {GRID_SIZE}x{GRID_SIZE}"
           + (" | headless" if args.headless else ""))
     print(f"Closed loop: {'on' if loop.enabled else 'off'} (gain {loop.gain})")
+    if nu > 0:
+        print(f"Units: {nu} groups of ~{PARTICLE_N // nu:,} agents | tether {tether_prob[None]:g}/step | "
+              f"unit gain {unit_gain[None]:g} | look {args.look}")
     print("Time step: " + (f"fixed {args.fixed_dt:.5f} s/step ({1 / args.fixed_dt:.0f} steps per simulated s)"
                            if args.fixed_dt > 0 else "wall clock"))
     if args.seconds is not None:
@@ -323,12 +445,19 @@ def main():
             sim_frames += 1
             # Update neural modulation
             mod = driver.update(dt)
-            deposit_strength[None] = mod["deposit"]
-            sense_dist[None] = mod["sense_dist"]
-            move_angle[None] = mod["move_angle"]
+
+            # Per-unit spikes this frame -> GPU (the only per-unit CPU work).
+            # The closed loop scales how strongly they drive their agent groups.
+            if nu > 0 and mod["unit_counts"].any():
+                counts = mod["unit_counts"] * mod.get("unit_drive_scale", 1.0)
+                if len(counts) > MAX_UNITS:
+                    counts = np.bincount(np.arange(len(counts)) % MAX_UNITS,
+                                         weights=counts, minlength=MAX_UNITS)
+                unit_buf[:nu] = counts[:nu]
+                unit_counts.from_numpy(unit_buf)
 
             # Simulate
-            step()
+            step(mod["deposit"], mod["sense_dist"], mod["move_angle"])
 
             # Closed loop: measure the trail, bias the driver for next frame.
             # (One frame of lag is fine: the trail itself integrates over seconds.)

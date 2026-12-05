@@ -158,6 +158,81 @@ printed rate/burst/synchrony values differ clearly from the synthetic driver.
    CC-BY-4.0). The DANDI 001603 citation lists more authors than I have read; copy it
    in full from the dandiset page.
 
+## M2: Give neurons identity
+
+### Iteration 1 (2026-12-05): Ben said to run all remaining milestones, then commit and push
+**Plan**
+- Check whether the burst detector fragments events (M1 open question 5).
+- Pick per-unit identity vs burst/synchrony mapping, implement it in Taichi kernels.
+- Soften the rate/burst saturation (M1 open question 4); add `--speed` < 1.
+- Verify burst spread in frames and fps vs the M0 baseline.
+
+**Burst detector check (measured on HO1)**: not fragmenting. Merging events < 0.5 s
+apart changes 77 → 74; a synchrony detector (≥ 15% of units per 50 ms bin) finds 79.
+HO1 has a network burst every ~2.4 s, median 600 ms long. In the strongest burst
+104/131 units fire within 750 ms, recruited over ~250 ms (latency p10 66 ms,
+median 277 ms), with a weak spatial gradient (corr(latency, chip y) = +0.23).
+
+**Choice: each unit owns a group of agents** (in the spirit of Simulacra Naturae's
+one-agent-per-neuron mapping). Rejected alternative: burst/synchrony as global
+parameters. That changes the whole field at once, so a burst could never be
+seen *spreading*; per-unit groups placed at each unit's array position can.
+
+**Changed**
+- `drivers/organoid_driver.py`: NWB loader also returns unit x/y positions; driver
+  returns per-frame `unit_counts` (spikes per unit in the frame's playback window,
+  exact across the loop seam) and `unit_drive_scale` (closed-loop gain); unit
+  positions normalised into the grid keeping aspect. Rate: `2*tanh(0.35*log1p(x))`
+  and burst: `2*tanh(0.25*x)` instead of hard clips (HO1: rate p95 1.56, max 1.68,
+  0% of bins at 2.0, was ≥ 5%).
+- `neural_physarum.py`:
+  - agents dealt round-robin to units (131 groups of ~3,816), spawned around the
+    unit's site; per-step tether chance 0.0015 (~11 s mean life) to respawn there.
+  - GPU per-unit activity envelope (decay 0.90/step, ~160 ms) boosts the group's
+    deposit `dep * (1 + 3 * tanh(act))` and paints a fast-decaying glow layer.
+  - `--look piece`: log tone map (fixes open question 3 for the piece), cool trail,
+    warm glow blended over it with a render-only halo. `--look classic` (default)
+    is unchanged; without unit data the glow is always 0, so the default synthetic
+    run renders exactly as before.
+  - `--tether`, `--unit-gain`; `--speed` help documents < 1 as time stretch.
+  - CPU per frame: one upload of unit counts, *only on frames with spikes* (32% at
+    half speed); the kernel clears them after use.
+  - Modulation values are now `step()` kernel arguments instead of three 0-D field
+    writes (each was a separate ~70 µs launch on Windows/CUDA).
+- Tried and reverted: one 2-element stats field read with `to_numpy()` (slower
+  than two scalar reads), and accumulating into a 1-D field element (lost Taichi's
+  reduction optimisation, GPU 84%, ~370 fps). Comments in the code say why.
+
+**Verified (measured)**
+- Driver: per-unit counts over a full loop + 10 s past the seam equal the file's
+  spikes exactly, at speed 1.0 and 0.5.
+- Burst spread: `out/m2_final` (16 s, speed 0.5, piece look, every 4th frame).
+  Sheet `out/m2_burst_spread.png` (frames 700, 708, 712, 716 top; 720, 728, 740, 756
+  bottom): the lower-left cluster lights first, then the right crescent and top
+  rings, then the middle ring; the whole network is lit at 720–728 and cools by
+  756. Glow-lit area 1.4% → 4.5% of the field in ~0.3 s.
+- fps, 500k agents, 30 s, wall-clock dt, no recording (steady state, first line
+  excluded), `out/m2_fps_*_final`:
+  | run | mean fps (range) |
+  |---|---|
+  | M0 baseline, synthetic | 1588 (1394–1866) |
+  | synthetic after M2 | 2159 (1975–2477) |
+  | HO1 units, speed 0.5 | **1845** (1566–2223): +16% vs M0 baseline, −15% vs synthetic on the same code |
+  Before the launch optimisations units measured 957 and 1249 (fails), so the pass
+  depends on them.
+- Peaks across M2 runs: GPU ≤ 41% (84% in the reverted 1-D atomic attempt), VRAM
+  ≤ 1321 MB (10.8%), GPU temp ≤ 43 C, RAM ≤ 37.9%, CPU ≤ 25%. No sysmon trips.
+
+**M2 done.**
+
+**Notes / open questions**
+- Two fps runs did not start, and I could not see why: my output filter hid
+  run_timed's own lines. A pre-flight `sysmon --check` refusal is the likely cause
+  (it would print "CHECK FAILED"); a repeat with the lines visible passed.
+- PNG writing (`ti.tools.imwrite`) costs ~0.2 s per 1024² frame. M4 needs ~4,500+
+  frames, so it needs a faster writer.
+- The windowed default run is still unchecked by hand (M0 open question 2).
+
 ## Ideas
 - Log-scale or percentile tone mapping so dense trail keeps structure (open question 3).
 - Record frames asynchronously or as raw arrays to cut the recording fps cost.
