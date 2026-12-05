@@ -42,12 +42,17 @@ MAX_DEV_SECONDS = 120  # GOAL_LOOP.md: max 120 s per run while developing
 def find_running_sims() -> list[psutil.Process]:
     me = os.getpid()
     found = []
-    for p in psutil.process_iter(["pid", "cmdline"]):
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
-            cmd = " ".join(p.info["cmdline"] or [])
+            name = (p.info["name"] or "").lower()
+            args = p.info["cmdline"] or []
         except psutil.Error:
             continue
-        if p.info["pid"] != me and "neural_physarum.py" in cmd:
+        # Only Python processes whose script argument is the sim. Matching the
+        # whole command line also caught shells whose command text merely
+        # mentioned the file name, and refused runs for no reason.
+        if (p.info["pid"] != me and name.startswith("python")
+                and any(os.path.basename(a) == "neural_physarum.py" for a in args[1:])):
             found.append(p)
     return found
 
